@@ -1,0 +1,14 @@
+# Example only. Copy to a caller repo and replace PINNED_LIBRARY_COMMIT_SHA.
+name: CodeQL Python
+'on':
+  pull_request: {}
+  push:
+    branches:
+    - main
+permissions:
+  contents: read
+  actions: read
+  security-events: write
+jobs:
+  security:
+    uses: jordanistan/github-actions/.github/workflows/codeql-python.yml@PINNED_LIBRARY_COMMIT_SHA

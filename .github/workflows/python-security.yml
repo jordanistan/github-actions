@@ -1,0 +1,45 @@
+name: Reusable Python security gate
+'on':
+  workflow_call:
+    inputs:
+      python_version:
+        description: Python interpreter version (major.minor).
+        type: string
+        required: false
+        default: '3.12'
+      source_path:
+        description: Relative path to the Python source directory.
+        type: string
+        required: false
+        default: .
+      requirements_file:
+        description: Relative path to a fully resolved, hash-locked requirements file.
+        type: string
+        required: false
+        default: requirements.txt
+      artifact_prefix:
+        description: Unique prefix for evidence artifacts when calling multiple times in one run.
+        type: string
+        required: false
+        default: devsecops
+permissions:
+  contents: read
+jobs:
+  sast:
+    uses: ./.github/workflows/python-sast.yml
+    with:
+      python_version: ${{ inputs.python_version }}
+      source_path: ${{ inputs.source_path }}
+      artifact_prefix: ${{ inputs.artifact_prefix }}
+  dependencies:
+    uses: ./.github/workflows/python-dependency-audit.yml
+    with:
+      python_version: ${{ inputs.python_version }}
+      requirements_file: ${{ inputs.requirements_file }}
+      artifact_prefix: ${{ inputs.artifact_prefix }}
+  sbom:
+    uses: ./.github/workflows/python-sbom.yml
+    with:
+      python_version: ${{ inputs.python_version }}
+      requirements_file: ${{ inputs.requirements_file }}
+      artifact_prefix: ${{ inputs.artifact_prefix }}

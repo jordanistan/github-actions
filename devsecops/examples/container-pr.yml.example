@@ -1,0 +1,15 @@
+# Example only. Copy to a caller repo and replace PINNED_LIBRARY_COMMIT_SHA.
+name: Container security
+'on':
+  pull_request: {}
+  push:
+    branches:
+    - main
+permissions:
+  contents: read
+jobs:
+  security:
+    uses: jordanistan/github-actions/.github/workflows/container-security.yml@PINNED_LIBRARY_COMMIT_SHA
+    with:
+      dockerfile: Dockerfile
+      context: .

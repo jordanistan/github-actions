@@ -1,0 +1,73 @@
+name: Reusable Python dependency audit
+'on':
+  workflow_call:
+    inputs:
+      python_version:
+        description: Python interpreter version (major.minor).
+        type: string
+        required: false
+        default: '3.12'
+      requirements_file:
+        description: Relative path to a fully resolved, hash-locked requirements file.
+        type: string
+        required: false
+        default: requirements.txt
+      artifact_prefix:
+        description: Unique prefix for evidence artifacts when calling multiple times in one run.
+        type: string
+        required: false
+        default: devsecops
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+    - name: Check out caller source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        fetch-depth: 1
+    - name: Set up Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      with:
+        python-version: ${{ inputs.python_version }}
+    - name: Validate requirements_file path
+      shell: bash
+      run: |
+        set -euo pipefail
+        [[ -n "$LOCK_FILE" && "$LOCK_FILE" != /* && "$LOCK_FILE" != *$'\n'* && "$LOCK_FILE" != *$'\r'* ]] || { echo "Expected a relative, single-line path" >&2; exit 1; }
+        root="$(realpath -e -- "$GITHUB_WORKSPACE")"
+        resolved="$(realpath -e -- "$root/$LOCK_FILE")"
+        [[ "$resolved" == "$root" || "$resolved" == "$root/"* ]] || { echo "Path escapes the checked-out workspace" >&2; exit 1; }
+        [[ "$resolved" != *$'\n'* && "$resolved" != *$'\r'* ]] || exit 1
+        [[ -f "$resolved" ]] || { echo "Required path not found" >&2; exit 1; }
+        printf 'lock=%s\n' "$resolved" >> "$GITHUB_OUTPUT"
+      env:
+        LOCK_FILE: ${{ inputs.requirements_file }}
+      id: lock
+    - name: Install version-pinned scanner
+      shell: bash
+      run: |
+        set -euo pipefail
+        python -I -m pip install --disable-pip-version-check --only-binary=:all: 'pip-audit==2.10.1'
+    - name: Audit pinned requirements (fail on any known vulnerability)
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Do not install the caller's dependencies or invoke its build backend.
+        # The lock file must include all transitive packages and hashes.
+        python -I -m pip_audit --strict --require-hashes --no-deps --disable-pip \
+          -r "$REQUIREMENTS" --format json --output "$RUNNER_TEMP/pip-audit.json"
+        test -s "$RUNNER_TEMP/pip-audit.json"
+      env:
+        REQUIREMENTS: ${{ steps.lock.outputs.lock }}
+    - name: Upload ${{ format('{0}-pip-audit', inputs.artifact_prefix) }} evidence
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: ${{ format('{0}-pip-audit', inputs.artifact_prefix) }}
+        path: ${{ runner.temp }}/pip-audit.json
+        retention-days: 14
+        if-no-files-found: warn
+      if: ${{ always() }}

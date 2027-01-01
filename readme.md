@@ -1,5 +1,9 @@
 # GitHub Actions library
 
+## Reusable DevSecOps baseline
+
+Review the [central security pipeline library](devsecops/README.md), [caller examples](devsecops/examples/), and [validation record](devsecops/validation.md). Ten opt-in `workflow_call` definitions cover Python, container, infrastructure, DAST, dependency review, CodeQL, SBOMs and release signing. Historical workflow archives remain separate.
+
 A central collection of archived GitHub Actions workflows and existing examples. See the [workflow catalog](workflows/README.md) for the by-repository inventory and the [provenance manifest](workflows/manifest.json) for source paths and blob IDs.
 
 **Archive contents:** 80 workflow files from 24 public source repositories (default branch snapshot). Archives are inert outside `.github/workflows/` and do not run in this repository. The existing examples and original guide are retained below.
