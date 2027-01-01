@@ -1,3 +1,11 @@
+# GitHub Actions library
+
+A central collection of archived GitHub Actions workflows and existing examples. See the [workflow catalog](workflows/README.md) for the by-repository inventory and the [provenance manifest](workflows/manifest.json) for source paths and blob IDs.
+
+**Archive contents:** 80 workflow files from 24 public source repositories (default branch snapshot). Archives are inert outside `.github/workflows/` and do not run in this repository. The existing examples and original guide are retained below.
+
+---
+
 Sure, here's an example README.md file to explain how to run the Github Action:
 
 # Docker Build and Push Github Action
