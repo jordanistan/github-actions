@@ -1,0 +1,74 @@
+name: Reusable Python SAST (Bandit)
+'on':
+  workflow_call:
+    inputs:
+      python_version:
+        description: Python interpreter version (major.minor).
+        type: string
+        required: false
+        default: '3.12'
+      source_path:
+        description: Relative path to the Python source directory.
+        type: string
+        required: false
+        default: .
+      artifact_prefix:
+        description: Unique prefix for evidence artifacts when calling multiple times in one run.
+        type: string
+        required: false
+        default: devsecops
+permissions:
+  contents: read
+jobs:
+  bandit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+    - name: Check out caller source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        fetch-depth: 1
+    - name: Set up Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      with:
+        python-version: ${{ inputs.python_version }}
+    - name: Validate source_path path
+      shell: bash
+      run: |
+        set -euo pipefail
+        [[ -n "$SOURCE_PATH" && "$SOURCE_PATH" != /* && "$SOURCE_PATH" != *$'\n'* && "$SOURCE_PATH" != *$'\r'* ]] || { echo "Expected a relative, single-line path" >&2; exit 1; }
+        root="$(realpath -e -- "$GITHUB_WORKSPACE")"
+        resolved="$(realpath -e -- "$root/$SOURCE_PATH")"
+        [[ "$resolved" == "$root" || "$resolved" == "$root/"* ]] || { echo "Path escapes the checked-out workspace" >&2; exit 1; }
+        [[ "$resolved" != *$'\n'* && "$resolved" != *$'\r'* ]] || exit 1
+        [[ -d "$resolved" ]] || { echo "Required path not found" >&2; exit 1; }
+        printf 'source=%s\n' "$resolved" >> "$GITHUB_OUTPUT"
+      env:
+        SOURCE_PATH: ${{ inputs.source_path }}
+      id: source
+    - name: Install version-pinned scanner
+      shell: bash
+      run: |
+        set -euo pipefail
+        python -I -m pip install --disable-pip-version-check --only-binary=:all: 'bandit==1.9.4'
+    - name: Scan Python source (medium and high severity)
+      shell: bash
+      run: |
+        set -euo pipefail
+        if ! find "$SCAN_PATH" -type f -name '*.py' -print -quit | grep -q .; then
+          echo "No Python source files found" >&2
+          exit 1
+        fi
+        python -I -m bandit -r "$SCAN_PATH" -ll --ignore-nosec -f json -o "$RUNNER_TEMP/bandit.json"
+        test -s "$RUNNER_TEMP/bandit.json"
+      env:
+        SCAN_PATH: ${{ steps.source.outputs.source }}
+    - name: Upload ${{ format('{0}-bandit', inputs.artifact_prefix) }} evidence
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: ${{ format('{0}-bandit', inputs.artifact_prefix) }}
+        path: ${{ runner.temp }}/bandit.json
+        retention-days: 14
+        if-no-files-found: warn
+      if: ${{ always() }}

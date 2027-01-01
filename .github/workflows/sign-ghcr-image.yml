@@ -1,0 +1,126 @@
+name: Reusable opt-in GHCR keyless image signing
+'on':
+  workflow_call:
+    inputs:
+      image_digest:
+        description: 'Digest of the already-published GHCR image (sha256: followed by 64 lowercase hex characters).'
+        type: string
+        required: true
+      confirm_signing:
+        description: Explicit opt-in to registry writes and public transparency logging.
+        type: boolean
+        required: false
+        default: false
+      artifact_prefix:
+        description: Unique prefix for evidence artifacts when calling multiple times in one run.
+        type: string
+        required: false
+        default: devsecops
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+jobs:
+  scan_digest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    steps:
+    - name: Require explicit tag-release signing and a valid digest
+      shell: bash
+      run: |
+        set -euo pipefail
+        [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]] || { echo "Signing is restricted to tag-push callers" >&2; exit 1; }
+        [[ "$CONFIRM_SIGNING" == true ]] || { echo "Explicit signing opt-in required" >&2; exit 1; }
+        [[ "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "Expected a sha256 digest" >&2; exit 1; }
+        printf 'image=ghcr.io/%s@%s\n' "${GITHUB_REPOSITORY,,}" "$IMAGE_DIGEST" >> "$GITHUB_OUTPUT"
+      env:
+        CONFIRM_SIGNING: ${{ inputs.confirm_signing }}
+        IMAGE_DIGEST: ${{ inputs.image_digest }}
+      id: release
+    - name: Pull the exact published digest without executing it
+      shell: bash
+      run: |
+        set -euo pipefail
+        printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+        docker pull "$IMAGE"
+      env:
+        REGISTRY_TOKEN: ${{ github.token }}
+        IMAGE: ${{ steps.release.outputs.image }}
+    - name: Create scanner-owned Trivy configuration
+      shell: bash
+      run: |
+        printf '{}\n' > "$RUNNER_TEMP/devsecops-trivy.yaml"
+    - name: Gate the exact digest before signing
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+      with:
+        version: v0.70.0
+        cache: false
+        ignore-unfixed: false
+        trivy-config: ${{ runner.temp }}/devsecops-trivy.yaml
+        scan-type: image
+        image-ref: ${{ steps.release.outputs.image }}
+        scanners: vuln
+        severity: HIGH,CRITICAL
+        exit-code: '1'
+        format: json
+        output: ${{ runner.temp }}/trivy-release.json
+      env:
+        TRIVY_IGNOREFILE: /dev/null
+    - name: Require release scan evidence
+      shell: bash
+      run: |
+        test -s "$RUNNER_TEMP/trivy-release.json"
+    - name: Upload ${{ format('{0}-release-digest-scan', inputs.artifact_prefix) }} evidence
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: ${{ format('{0}-release-digest-scan', inputs.artifact_prefix) }}
+        path: ${{ runner.temp }}/trivy-release.json
+        retention-days: 14
+        if-no-files-found: warn
+      if: ${{ always() }}
+    - name: Log out of GHCR
+      shell: bash
+      run: |
+        docker logout ghcr.io >/dev/null 2>&1 || true
+      if: ${{ always() }}
+    outputs:
+      image: ${{ steps.release.outputs.image }}
+  sign:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+    - name: Require explicit tag-release signing and a valid digest
+      shell: bash
+      run: |
+        set -euo pipefail
+        [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]] || { echo "Signing is restricted to tag-push callers" >&2; exit 1; }
+        [[ "$CONFIRM_SIGNING" == true ]] || { echo "Explicit signing opt-in required" >&2; exit 1; }
+        [[ "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "Expected a sha256 digest" >&2; exit 1; }
+        printf 'image=ghcr.io/%s@%s\n' "${GITHUB_REPOSITORY,,}" "$IMAGE_DIGEST" >> "$GITHUB_OUTPUT"
+      env:
+        CONFIRM_SIGNING: ${{ inputs.confirm_signing }}
+        IMAGE_DIGEST: ${{ inputs.image_digest }}
+      id: release
+    - name: Install Cosign
+      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+    - name: Sign the verified caller image by digest using GitHub OIDC
+      shell: bash
+      run: |
+        set -euo pipefail
+        [[ "$IMAGE" == "$GATED_IMAGE" ]] || { echo "Scanned digest did not match signing digest" >&2; exit 1; }
+        printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+        trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+        cosign sign --yes "$IMAGE"
+        echo "Signed image: $IMAGE" >> "$GITHUB_STEP_SUMMARY"
+      env:
+        REGISTRY_TOKEN: ${{ github.token }}
+        IMAGE: ${{ steps.release.outputs.image }}
+        GATED_IMAGE: ${{ needs.scan_digest.outputs.image }}
+    needs: scan_digest

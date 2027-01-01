@@ -1,0 +1,124 @@
+name: Reusable container security and SBOM
+'on':
+  workflow_call:
+    inputs:
+      dockerfile:
+        description: Relative path to Dockerfile in the checked-out caller.
+        type: string
+        required: false
+        default: Dockerfile
+      context:
+        description: Relative Docker build context in the checked-out caller.
+        type: string
+        required: false
+        default: .
+      artifact_prefix:
+        description: Unique prefix for evidence artifacts when calling multiple times in one run.
+        type: string
+        required: false
+        default: devsecops
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - name: Check out caller source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        fetch-depth: 1
+    - name: Validate dockerfile path
+      shell: bash
+      run: |
+        set -euo pipefail
+        [[ -n "$DOCKERFILE_PATH" && "$DOCKERFILE_PATH" != /* && "$DOCKERFILE_PATH" != *$'\n'* && "$DOCKERFILE_PATH" != *$'\r'* ]] || { echo "Expected a relative, single-line path" >&2; exit 1; }
+        root="$(realpath -e -- "$GITHUB_WORKSPACE")"
+        resolved="$(realpath -e -- "$root/$DOCKERFILE_PATH")"
+        [[ "$resolved" == "$root" || "$resolved" == "$root/"* ]] || { echo "Path escapes the checked-out workspace" >&2; exit 1; }
+        [[ "$resolved" != *$'\n'* && "$resolved" != *$'\r'* ]] || exit 1
+        [[ -f "$resolved" ]] || { echo "Required path not found" >&2; exit 1; }
+        printf 'dockerfile=%s\n' "$resolved" >> "$GITHUB_OUTPUT"
+      env:
+        DOCKERFILE_PATH: ${{ inputs.dockerfile }}
+      id: dockerfile
+    - name: Validate context path
+      shell: bash
+      run: |
+        set -euo pipefail
+        [[ -n "$CONTEXT_PATH" && "$CONTEXT_PATH" != /* && "$CONTEXT_PATH" != *$'\n'* && "$CONTEXT_PATH" != *$'\r'* ]] || { echo "Expected a relative, single-line path" >&2; exit 1; }
+        root="$(realpath -e -- "$GITHUB_WORKSPACE")"
+        resolved="$(realpath -e -- "$root/$CONTEXT_PATH")"
+        [[ "$resolved" == "$root" || "$resolved" == "$root/"* ]] || { echo "Path escapes the checked-out workspace" >&2; exit 1; }
+        [[ "$resolved" != *$'\n'* && "$resolved" != *$'\r'* ]] || exit 1
+        [[ -d "$resolved" ]] || { echo "Required path not found" >&2; exit 1; }
+        printf 'context=%s\n' "$resolved" >> "$GITHUB_OUTPUT"
+      env:
+        CONTEXT_PATH: ${{ inputs.context }}
+      id: context
+    - name: Build caller image locally (no push)
+      shell: bash
+      run: |
+        set -euo pipefail
+        docker build --file "$DOCKERFILE" --tag devsecops-candidate:local "$BUILD_CONTEXT"
+      env:
+        DOCKERFILE: ${{ steps.dockerfile.outputs.dockerfile }}
+        BUILD_CONTEXT: ${{ steps.context.outputs.context }}
+      id: build
+    - name: Create scanner-owned Trivy configuration
+      shell: bash
+      run: |
+        printf '{}\n' > "$RUNNER_TEMP/devsecops-trivy.yaml"
+    - name: Scan image (high and critical vulnerabilities)
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+      with:
+        version: v0.70.0
+        cache: false
+        ignore-unfixed: false
+        trivy-config: ${{ runner.temp }}/devsecops-trivy.yaml
+        scan-type: image
+        image-ref: devsecops-candidate:local
+        scanners: vuln
+        severity: HIGH,CRITICAL
+        exit-code: '1'
+        format: json
+        output: ${{ runner.temp }}/trivy-image.json
+      env:
+        TRIVY_IGNOREFILE: /dev/null
+    - name: Create container CycloneDX SBOM
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+      with:
+        version: v0.70.0
+        cache: false
+        ignore-unfixed: false
+        trivy-config: ${{ runner.temp }}/devsecops-trivy.yaml
+        scan-type: image
+        image-ref: devsecops-candidate:local
+        exit-code: '0'
+        format: cyclonedx
+        output: ${{ runner.temp }}/container.cdx.json
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+    - name: Require both container reports
+      shell: bash
+      run: |
+        set -euo pipefail
+        test -s "$RUNNER_TEMP/trivy-image.json"
+        test -s "$RUNNER_TEMP/container.cdx.json"
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+    - name: Upload ${{ format('{0}-image-vulnerabilities', inputs.artifact_prefix) }} evidence
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: ${{ format('{0}-image-vulnerabilities', inputs.artifact_prefix) }}
+        path: ${{ runner.temp }}/trivy-image.json
+        retention-days: 14
+        if-no-files-found: warn
+      if: ${{ always() && steps.build.outcome == 'success' }}
+    - name: Upload ${{ format('{0}-container-sbom', inputs.artifact_prefix) }} evidence
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: ${{ format('{0}-container-sbom', inputs.artifact_prefix) }}
+        path: ${{ runner.temp }}/container.cdx.json
+        retention-days: 14
+        if-no-files-found: warn
+      if: ${{ always() && steps.build.outcome == 'success' }}

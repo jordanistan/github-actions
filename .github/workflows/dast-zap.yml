@@ -1,0 +1,152 @@
+name: Reusable isolated ZAP baseline scan
+'on':
+  workflow_call:
+    inputs:
+      dockerfile:
+        description: Relative path to Dockerfile in the checked-out caller.
+        type: string
+        required: false
+        default: Dockerfile
+      context:
+        description: Relative Docker build context in the checked-out caller.
+        type: string
+        required: false
+        default: .
+      app_port:
+        description: HTTP port exposed by the locally built candidate container.
+        type: number
+        required: false
+        default: 8080
+      zap_image:
+        description: Reviewed official ZAP GHCR image pinned to a complete sha256 digest.
+        type: string
+        required: true
+      fail_on_warning:
+        description: Fail on ZAP passive warnings as well as failures.
+        type: boolean
+        required: false
+        default: true
+      artifact_prefix:
+        description: Unique prefix for evidence artifacts when calling multiple times in one run.
+        type: string
+        required: false
+        default: devsecops
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - name: Validate scanner image and app port
+      shell: bash
+      run: |
+        set -euo pipefail
+        [[ "$ZAP_IMAGE" =~ ^ghcr\.io/zaproxy/zaproxy@sha256:[a-f0-9]{64}$ ]] || { echo "Supply an official ZAP image pinned by digest" >&2; exit 1; }
+        [[ "$APP_PORT" =~ ^[0-9]{1,5}$ ]] && (( APP_PORT >= 1 && APP_PORT <= 65535 )) || { echo "Invalid port" >&2; exit 1; }
+      env:
+        ZAP_IMAGE: ${{ inputs.zap_image }}
+        APP_PORT: ${{ inputs.app_port }}
+    - name: Check out caller source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        fetch-depth: 1
+    - name: Validate dockerfile path
+      shell: bash
+      run: |
+        set -euo pipefail
+        [[ -n "$DOCKERFILE_PATH" && "$DOCKERFILE_PATH" != /* && "$DOCKERFILE_PATH" != *$'\n'* && "$DOCKERFILE_PATH" != *$'\r'* ]] || { echo "Expected a relative, single-line path" >&2; exit 1; }
+        root="$(realpath -e -- "$GITHUB_WORKSPACE")"
+        resolved="$(realpath -e -- "$root/$DOCKERFILE_PATH")"
+        [[ "$resolved" == "$root" || "$resolved" == "$root/"* ]] || { echo "Path escapes the checked-out workspace" >&2; exit 1; }
+        [[ "$resolved" != *$'\n'* && "$resolved" != *$'\r'* ]] || exit 1
+        [[ -f "$resolved" ]] || { echo "Required path not found" >&2; exit 1; }
+        printf 'dockerfile=%s\n' "$resolved" >> "$GITHUB_OUTPUT"
+      env:
+        DOCKERFILE_PATH: ${{ inputs.dockerfile }}
+      id: dockerfile
+    - name: Validate context path
+      shell: bash
+      run: |
+        set -euo pipefail
+        [[ -n "$CONTEXT_PATH" && "$CONTEXT_PATH" != /* && "$CONTEXT_PATH" != *$'\n'* && "$CONTEXT_PATH" != *$'\r'* ]] || { echo "Expected a relative, single-line path" >&2; exit 1; }
+        root="$(realpath -e -- "$GITHUB_WORKSPACE")"
+        resolved="$(realpath -e -- "$root/$CONTEXT_PATH")"
+        [[ "$resolved" == "$root" || "$resolved" == "$root/"* ]] || { echo "Path escapes the checked-out workspace" >&2; exit 1; }
+        [[ "$resolved" != *$'\n'* && "$resolved" != *$'\r'* ]] || exit 1
+        [[ -d "$resolved" ]] || { echo "Required path not found" >&2; exit 1; }
+        printf 'context=%s\n' "$resolved" >> "$GITHUB_OUTPUT"
+      env:
+        CONTEXT_PATH: ${{ inputs.context }}
+      id: context
+    - name: Build caller image locally (no push)
+      shell: bash
+      run: |
+        set -euo pipefail
+        docker build --file "$DOCKERFILE" --tag devsecops-candidate:local "$BUILD_CONTEXT"
+      env:
+        DOCKERFILE: ${{ steps.dockerfile.outputs.dockerfile }}
+        BUILD_CONTEXT: ${{ steps.context.outputs.context }}
+      id: build
+    - name: Start app on an internal-only Docker network
+      shell: bash
+      run: |
+        set -euo pipefail
+        docker pull "$ZAP_IMAGE"
+        mkdir -p "$RUNNER_TEMP/zap-reports"
+        chmod a+w "$RUNNER_TEMP/zap-reports"
+        docker network create --internal devsecops-dast-net
+        docker run -d --name devsecops-dast-app --network devsecops-dast-net \
+          --network-alias app --security-opt no-new-privileges --cap-drop ALL devsecops-candidate:local
+        docker run --rm --network devsecops-dast-net --entrypoint python3 "$ZAP_IMAGE" -c '
+        import sys, time, urllib.request, urllib.error
+        url = "http://app:" + sys.argv[1] + "/"
+        for _ in range(30):
+            try:
+                with urllib.request.urlopen(url, timeout=2): pass
+                sys.exit(0)
+            except urllib.error.HTTPError:
+                sys.exit(0)
+            except (OSError, urllib.error.URLError):
+                time.sleep(2)
+        sys.exit("Local app did not become ready")
+        ' "$APP_PORT"
+      env:
+        ZAP_IMAGE: ${{ inputs.zap_image }}
+        APP_PORT: ${{ inputs.app_port }}
+      id: app
+    - name: Run bounded passive ZAP baseline against local app
+      shell: bash
+      run: |
+        set -euo pipefail
+        status=0
+        docker run --rm --network devsecops-dast-net \
+          -v "$RUNNER_TEMP/zap-reports:/zap/wrk:rw" "$ZAP_IMAGE" \
+          zap-baseline.py -t "http://app:$APP_PORT" -m 1 -T 5 -J zap.json -r zap.html || status=$?
+        # 0 pass; 1 failure; 2 warning; other values are tool errors.
+        test -s "$RUNNER_TEMP/zap-reports/zap.json"
+        test -s "$RUNNER_TEMP/zap-reports/zap.html"
+        if [[ "$status" == 2 && "$FAIL_ON_WARNING" == false ]]; then
+          echo "Passive warnings reported; caller explicitly chose advisory warnings."
+          exit 0
+        fi
+        exit "$status"
+      env:
+        ZAP_IMAGE: ${{ inputs.zap_image }}
+        APP_PORT: ${{ inputs.app_port }}
+        FAIL_ON_WARNING: ${{ inputs.fail_on_warning }}
+    - name: Upload ${{ format('{0}-zap-baseline', inputs.artifact_prefix) }} evidence
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: ${{ format('{0}-zap-baseline', inputs.artifact_prefix) }}
+        path: ${{ runner.temp }}/zap-reports
+        retention-days: 14
+        if-no-files-found: warn
+      if: ${{ always() }}
+    - name: Clean up local app and network
+      shell: bash
+      run: |
+        docker rm -f devsecops-dast-app >/dev/null 2>&1 || true
+        docker network rm devsecops-dast-net >/dev/null 2>&1 || true
+      if: ${{ always() }}

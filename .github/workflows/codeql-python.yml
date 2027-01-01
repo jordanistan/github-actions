@@ -1,0 +1,26 @@
+name: Reusable CodeQL Python analysis
+'on':
+  workflow_call: {}
+permissions:
+  contents: read
+  actions: read
+  security-events: write
+jobs:
+  analyze:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - name: Check out caller source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        fetch-depth: 1
+    - name: Initialize CodeQL
+      uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+      with:
+        languages: python
+        build-mode: none
+    - name: Analyze and upload SARIF
+      uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+      with:
+        category: /language:python

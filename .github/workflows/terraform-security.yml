@@ -1,0 +1,125 @@
+name: Reusable Terraform and IaC security
+'on':
+  workflow_call:
+    inputs:
+      terraform_directory:
+        description: Relative directory containing the Terraform root module.
+        type: string
+        required: false
+        default: .
+      validate_module:
+        description: Also init with backend disabled and validate the root module (requires provider downloads).
+        type: boolean
+        required: false
+        default: false
+      artifact_prefix:
+        description: Unique prefix for evidence artifacts when calling multiple times in one run.
+        type: string
+        required: false
+        default: devsecops
+permissions:
+  contents: read
+jobs:
+  format:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+    - name: Check out caller source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        fetch-depth: 1
+    - name: Validate terraform_directory path
+      shell: bash
+      run: |
+        set -euo pipefail
+        [[ -n "$TF_DIR" && "$TF_DIR" != /* && "$TF_DIR" != *$'\n'* && "$TF_DIR" != *$'\r'* ]] || { echo "Expected a relative, single-line path" >&2; exit 1; }
+        root="$(realpath -e -- "$GITHUB_WORKSPACE")"
+        resolved="$(realpath -e -- "$root/$TF_DIR")"
+        [[ "$resolved" == "$root" || "$resolved" == "$root/"* ]] || { echo "Path escapes the checked-out workspace" >&2; exit 1; }
+        [[ "$resolved" != *$'\n'* && "$resolved" != *$'\r'* ]] || exit 1
+        [[ -d "$resolved" ]] || { echo "Required path not found" >&2; exit 1; }
+        printf 'module=%s\n' "$resolved" >> "$GITHUB_OUTPUT"
+      env:
+        TF_DIR: ${{ inputs.terraform_directory }}
+      id: module
+    - name: Install Terraform
+      uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
+      with:
+        terraform_version: 1.17.3
+        terraform_wrapper: false
+    - name: Check Terraform formatting
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd -- "$MODULE"
+        if ! find . -type f \( -name '*.tf' -o -name '*.tf.json' \) -print -quit | grep -q .; then
+          echo "No Terraform configuration found" >&2; exit 1
+        fi
+        terraform fmt -check -diff -recursive
+      env:
+        MODULE: ${{ steps.module.outputs.module }}
+    - name: Initialize without a backend and validate (optional)
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd -- "$MODULE"
+        terraform init -backend=false -input=false -lockfile=readonly
+        terraform validate -no-color
+      env:
+        MODULE: ${{ steps.module.outputs.module }}
+      if: ${{ inputs.validate_module }}
+  iac_scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+    - name: Check out caller source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        fetch-depth: 1
+    - name: Validate terraform_directory path
+      shell: bash
+      run: |
+        set -euo pipefail
+        [[ -n "$TF_DIR" && "$TF_DIR" != /* && "$TF_DIR" != *$'\n'* && "$TF_DIR" != *$'\r'* ]] || { echo "Expected a relative, single-line path" >&2; exit 1; }
+        root="$(realpath -e -- "$GITHUB_WORKSPACE")"
+        resolved="$(realpath -e -- "$root/$TF_DIR")"
+        [[ "$resolved" == "$root" || "$resolved" == "$root/"* ]] || { echo "Path escapes the checked-out workspace" >&2; exit 1; }
+        [[ "$resolved" != *$'\n'* && "$resolved" != *$'\r'* ]] || exit 1
+        [[ -d "$resolved" ]] || { echo "Required path not found" >&2; exit 1; }
+        printf 'module=%s\n' "$resolved" >> "$GITHUB_OUTPUT"
+      env:
+        TF_DIR: ${{ inputs.terraform_directory }}
+      id: module
+    - name: Create scanner-owned Trivy configuration
+      shell: bash
+      run: |
+        printf '{}\n' > "$RUNNER_TEMP/devsecops-trivy.yaml"
+    - name: Scan IaC (high and critical misconfigurations)
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+      with:
+        version: v0.70.0
+        cache: false
+        ignore-unfixed: false
+        trivy-config: ${{ runner.temp }}/devsecops-trivy.yaml
+        scan-type: config
+        scan-ref: ${{ steps.module.outputs.module }}
+        severity: HIGH,CRITICAL
+        exit-code: '1'
+        format: json
+        output: ${{ runner.temp }}/trivy-iac.json
+      env:
+        TRIVY_IGNOREFILE: /dev/null
+    - name: Require IaC report
+      shell: bash
+      run: |
+        test -s "$RUNNER_TEMP/trivy-iac.json"
+    - name: Upload ${{ format('{0}-terraform-iac', inputs.artifact_prefix) }} evidence
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: ${{ format('{0}-terraform-iac', inputs.artifact_prefix) }}
+        path: ${{ runner.temp }}/trivy-iac.json
+        retention-days: 14
+        if-no-files-found: warn
+      if: ${{ always() }}
